@@ -1391,6 +1391,116 @@ export const KalssStore = {
     return queue.length;
   },
 
+  async bulkImportDonors(
+    apiKey: string,
+    incoming: Array<{ userId?: string; username: string; displayName?: string; total: number }>,
+    mode: "merge" | "replace" = "merge"
+  ): Promise<{ donors: SyncedDonorRecord[]; importedCount: number }> {
+    const nowIso = new Date().toISOString();
+    const normalized: SyncedDonorRecord[] = [];
+    const seen = new Set<string>();
+
+    for (const item of incoming) {
+      const cleanUsername = String(item.username || "").trim();
+      const rawUid = String(item.userId || "").trim();
+      if (!cleanUsername && !rawUid) continue;
+      const uid = rawUid || `name:${cleanUsername.toLowerCase()}`;
+      const dedupeKey = rawUid ? `id:${rawUid}` : `u:${cleanUsername.toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      normalized.push({
+        userId: uid,
+        username: cleanUsername || `User_${uid}`,
+        displayName: String(item.displayName || cleanUsername || `User_${uid}`).trim(),
+        total: Math.max(0, Math.floor(Number(item.total) || 0)),
+        updatedAt: nowIso,
+      });
+    }
+
+    const sb = getSupabaseClient();
+    let currentDonors: SyncedDonorRecord[] = [];
+    let currentQueue: SyncedDonorRecord[] = [];
+
+    if (!sb) {
+      const data = loadLocalData();
+      currentDonors = data.syncedDonors?.[apiKey] || [];
+      currentQueue = data.pendingDonorSync?.[apiKey] || [];
+    } else {
+      const { data: row } = await sb
+        .from("kalss_game_state")
+        .select("synced_donors, pending_donor_sync")
+        .eq("api_key", apiKey)
+        .maybeSingle();
+      currentDonors = Array.isArray(row?.synced_donors) ? row.synced_donors : [];
+      currentQueue = Array.isArray(row?.pending_donor_sync) ? row.pending_donor_sync : [];
+    }
+
+    const donorMap = new Map<string, SyncedDonorRecord>();
+    const keyOf = (d: SyncedDonorRecord) =>
+      d.userId && !String(d.userId).startsWith("name:")
+        ? `id:${String(d.userId)}`
+        : `u:${String(d.username || "").toLowerCase()}`;
+
+    if (mode === "merge") {
+      for (const existing of currentDonors) {
+        donorMap.set(keyOf(existing), existing);
+      }
+    }
+
+    const importedKeys = new Set<string>();
+    for (const rec of normalized) {
+      const k = keyOf(rec);
+      importedKeys.add(k);
+      // Also remove any previous entry matching by username if now resolved to real userId
+      const uKey = `u:${rec.username.toLowerCase()}`;
+      if (k !== uKey && donorMap.has(uKey)) donorMap.delete(uKey);
+      donorMap.set(k, rec);
+    }
+
+    const nextDonors = Array.from(donorMap.values())
+      .filter((d) => d.total > 0)
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 500);
+
+    // Build Roblox DataStore sync queue
+    const queueMap = new Map<string, SyncedDonorRecord>();
+    for (const q of currentQueue) {
+      queueMap.set(keyOf(q), q);
+    }
+    if (mode === "replace") {
+      // Queue total = 0 reset for removed donors so Roblox clears them too
+      for (const old of currentDonors) {
+        const ok = keyOf(old);
+        if (!importedKeys.has(ok)) {
+          queueMap.set(ok, { ...old, total: 0, updatedAt: nowIso });
+        }
+      }
+    }
+    for (const rec of normalized) {
+      queueMap.set(keyOf(rec), rec);
+    }
+    const nextQueue = Array.from(queueMap.values());
+
+    if (!sb) {
+      const data = loadLocalData();
+      if (!data.syncedDonors) data.syncedDonors = {};
+      if (!data.pendingDonorSync) data.pendingDonorSync = {};
+      data.syncedDonors[apiKey] = nextDonors;
+      data.pendingDonorSync[apiKey] = nextQueue;
+      saveLocalData(data);
+      return { donors: nextDonors, importedCount: normalized.length };
+    }
+
+    await sb.from("kalss_game_state").upsert({
+      api_key: apiKey,
+      synced_donors: nextDonors,
+      pending_donor_sync: nextQueue,
+      updated_at: nowIso,
+    });
+    return { donors: nextDonors, importedCount: normalized.length };
+  },
+
   async consumePendingDonorSync(apiKey: string): Promise<SyncedDonorRecord[]> {
     return this.getPendingDonorSync(apiKey);
   },

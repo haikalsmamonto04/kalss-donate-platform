@@ -35,6 +35,9 @@ import {
   Layers,
   Wifi,
   QrCode,
+  Download,
+  Upload,
+  FileSpreadsheet,
 } from "lucide-react";
 
 interface GameMember {
@@ -228,6 +231,176 @@ export default function DashboardPage() {
   const [editingDonorId, setEditingDonorId] = useState<string | null>(null);
   const [editingDonorTotal, setEditingDonorTotal] = useState<number>(0);
   const [editingSaving, setEditingSaving] = useState<boolean>(false);
+
+  // Import & Export DataStore Donatur state
+  const [importPanelOpen, setImportPanelOpen] = useState(false);
+  const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
+  const [importPreview, setImportPreview] = useState<
+    Array<{ userId?: string; username: string; displayName?: string; total: number }>
+  >([]);
+  const [importFileName, setImportFileName] = useState<string>("");
+  const [importLoading, setImportLoading] = useState(false);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportDonorsJson = () => {
+    if (syncedDonors.length === 0) {
+      setManualStatus("⚠️ Belum ada data donatur untuk di-export.");
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    const payload = {
+      version: 1,
+      source: "Kalss Studio Real Gateway",
+      exportedAt: new Date().toISOString(),
+      totalPlayers: syncedDonors.length,
+      donors: syncedDonors.map((d) => ({
+        userId: d.userId,
+        username: d.username,
+        displayName: d.displayName,
+        total: d.total,
+        updatedAt: d.updatedAt,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kalss-donors-backup-${stamp}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setManualStatus(`✅ Berhasil export ${syncedDonors.length} data player ke file JSON.`);
+  };
+
+  const handleExportDonorsCsv = () => {
+    if (syncedDonors.length === 0) {
+      setManualStatus("⚠️ Belum ada data donatur untuk di-export.");
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [
+      ["Rank", "UserId", "Username", "DisplayName", "Total", "UpdatedAt"].join(","),
+      ...syncedDonors.map((d, idx) =>
+        [idx + 1, esc(d.userId), esc(d.username), esc(d.displayName), d.total, esc(d.updatedAt)].join(",")
+      ),
+    ];
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `kalss-donors-${stamp}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setManualStatus(`✅ Berhasil export ${syncedDonors.length} data player ke file CSV.`);
+  };
+
+  const handleParseImportFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      setImportFileName(file.name);
+      const parsed: Array<{ userId?: string; username: string; displayName?: string; total: number }> = [];
+
+      if (file.name.toLowerCase().endsWith(".json") || text.trim().startsWith("{") || text.trim().startsWith("[")) {
+        const json = JSON.parse(text);
+        const arr = Array.isArray(json) ? json : Array.isArray(json?.donors) ? json.donors : [];
+        for (const r of arr) {
+          if (!r || typeof r !== "object") continue;
+          const username = String(r.username || r.Username || r.name || "").trim();
+          const userId = String(r.userId || r.UserId || r.userid || r.id || "").trim();
+          const displayName = String(r.displayName || r.DisplayName || username).trim();
+          const total = Math.max(0, Math.floor(Number(r.total ?? r.Total ?? r.amount ?? 0) || 0));
+          if (username || userId) parsed.push({ userId, username, displayName, total });
+        }
+      } else {
+        // Parse CSV (supports Rank,UserId,Username,DisplayName,Total or Username,Total)
+        const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length > 0) {
+          const splitCsv = (line: string) => {
+            const cols: string[] = [];
+            let cur = "";
+            let inQ = false;
+            for (let i = 0; i < line.length; i++) {
+              const ch = line[i];
+              if (ch === '"') {
+                if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
+                else inQ = !inQ;
+              } else if (ch === "," && !inQ) {
+                cols.push(cur.trim());
+                cur = "";
+              } else {
+                cur += ch;
+              }
+            }
+            cols.push(cur.trim());
+            return cols;
+          };
+          const header = splitCsv(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
+          const hasHeader = header.includes("username") || header.includes("userid") || header.includes("total");
+          const startRow = hasHeader ? 1 : 0;
+          const iUid = header.indexOf("userid");
+          const iUser = header.indexOf("username");
+          const iDisp = header.indexOf("displayname");
+          const iTot = header.indexOf("total");
+
+          for (let r = startRow; r < lines.length; r++) {
+            const cols = splitCsv(lines[r]);
+            if (cols.length < 2) continue;
+            const userId = hasHeader && iUid >= 0 ? cols[iUid] || "" : "";
+            const username = hasHeader && iUser >= 0 ? cols[iUser] || "" : cols[0] || "";
+            const displayName = hasHeader && iDisp >= 0 ? cols[iDisp] || username : username;
+            const rawTot = hasHeader && iTot >= 0 ? cols[iTot] : cols[cols.length - 1];
+            const total = Math.max(0, Math.floor(Number(String(rawTot).replace(/[^0-9.-]/g, "")) || 0));
+            if (username || userId) parsed.push({ userId, username, displayName, total });
+          }
+        }
+      }
+
+      if (parsed.length === 0) {
+        setImportPreview([]);
+        setManualStatus("❌ File tidak berisi data donatur yang valid (gunakan format JSON/CSV).");
+        return;
+      }
+      setImportPreview(parsed);
+      setManualStatus(`📦 Terbaca ${parsed.length} data player dari "${file.name}". Klik Import & Sync untuk menyimpan.`);
+    } catch {
+      setImportPreview([]);
+      setManualStatus("❌ Gagal membaca file import. Pastikan format JSON atau CSV valid.");
+    }
+  };
+
+  const handleConfirmImportDonors = async () => {
+    if (importPreview.length === 0 || !currentKey) return;
+    setImportLoading(true);
+    setManualStatus(`⏳ Mengimport ${importPreview.length} player & me-resolve UserId Roblox...`);
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          key: currentKey,
+          action: "import_donors",
+          mode: importMode,
+          donors: importPreview,
+        }),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        setSyncedDonors(data.donors || []);
+        setImportPreview([]);
+        setImportFileName("");
+        setImportPanelOpen(false);
+        setManualStatus(
+          `✅ Berhasil import ${data.importedCount} player (${importMode === "replace" ? "Replace" : "Merge"}) & masuk antrean sync ke Roblox!`
+        );
+      } else {
+        setManualStatus(`❌ Gagal import: ${data.error || "error"}`);
+      }
+    } catch {
+      setManualStatus("❌ Gagal menghubungi server saat import.");
+    } finally {
+      setImportLoading(false);
+    }
+  };
 
   // Place Binding & Community Team state
   const [myPlaces, setMyPlaces] = useState<KeyRecord[]>([]);
@@ -2360,6 +2533,27 @@ Config.Backend = {
                 <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
                   <button
                     type="button"
+                    onClick={handleExportDonorsJson}
+                    className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportDonorsCsv}
+                    className="px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-xs font-bold text-cyan-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" /> Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportPanelOpen((v) => !v)}
+                    className="px-3 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-xs font-bold text-indigo-300 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" /> Import Data
+                  </button>
+                  <button
+                    type="button"
                     onClick={async () => {
                       setManualStatus("⏳ Mengantrekan semua donatur website ke Roblox...");
                       try {
@@ -2394,6 +2588,80 @@ Config.Backend = {
                   </button>
                 </div>
               </div>
+
+              {/* Panel Import Semua Data Player (JSON / CSV) */}
+              {importPanelOpen && (
+                <div className="p-4 rounded-2xl bg-[#090c14] border border-indigo-500/30 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
+                      <Upload className="w-3.5 h-3.5" /> Import Semua Data Player (JSON / CSV)
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setImportMode("merge")}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                          importMode === "merge"
+                            ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                            : "bg-white/5 border-white/10 text-slate-400"
+                        }`}
+                      >
+                        Gabung (Merge)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImportMode("replace")}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                          importMode === "replace"
+                            ? "bg-rose-500/20 border-rose-500/40 text-rose-300"
+                            : "bg-white/5 border-white/10 text-slate-400"
+                        }`}
+                      >
+                        Timpa Semua (Replace)
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Upload file hasil <b>Export JSON</b> atau <b>Export CSV</b> (format kolom: <code>UserId,Username,DisplayName,Total</code> atau cukup <code>Username,Total</code>). UserId kosong akan otomatis di-resolve dan langsung disync ke Roblox DataStore.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <input
+                      ref={importFileInputRef}
+                      type="file"
+                      accept=".json,.csv,application/json,text/csv"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleParseImportFile(f);
+                        e.target.value = "";
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => importFileInputRef.current?.click()}
+                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" /> {importFileName ? `Ganti File (${importFileName})` : "Pilih File .JSON / .CSV"}
+                    </button>
+                    {importPreview.length > 0 && (
+                      <span className="text-xs text-emerald-300 font-semibold">
+                        ✓ {importPreview.length} player siap diimport (Total Rp{" "}
+                        {importPreview.reduce((s, d) => s + d.total, 0).toLocaleString("id-ID")})
+                      </span>
+                    )}
+                    {importPreview.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={importLoading}
+                        onClick={handleConfirmImportDonors}
+                        className="ml-auto px-4 py-2 rounded-xl bg-indigo-500/25 hover:bg-indigo-500/35 border border-indigo-400/40 text-xs font-bold text-indigo-200 cursor-pointer disabled:opacity-50"
+                      >
+                        {importLoading ? "⏳ Mengimport..." : `Import ${importPreview.length} Player & Sync ke Roblox`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Form Tambah / Update DataStore Manual */}
               <div className="p-4 rounded-2xl bg-[#080a10] border border-white/10 space-y-3">
